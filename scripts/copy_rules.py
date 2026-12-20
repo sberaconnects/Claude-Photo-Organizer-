@@ -8,7 +8,7 @@ from pathlib import Path
 from plan_rules import file_hash
 
 
-def execute_plan(plan, source_root, destination):
+def execute_plan(plan, source_root, destination, progress=None, cancelled=None):
     source_root = Path(source_root).resolve(strict=True)
     destination = Path(destination).resolve()
 
@@ -23,6 +23,8 @@ def execute_plan(plan, source_root, destination):
     results = []
 
     for index, entry in enumerate(plan, 1):
+        if cancelled and cancelled():
+            break
         source = Path(entry["source"]).resolve(strict=True)
         target = destination / entry["target"]
         digest = entry["sha256"]
@@ -83,6 +85,9 @@ def execute_plan(plan, source_root, destination):
 
         else:
             raise ValueError("Unknown plan operation")
+
+        if progress:
+            progress(results[-1], index, len(plan))
 
         if index % 25 == 0 or index == len(plan):
             print(

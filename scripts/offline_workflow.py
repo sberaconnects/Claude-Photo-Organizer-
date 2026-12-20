@@ -1,6 +1,7 @@
 """Offline workflow with explicit plan approval."""
 
 import json
+from job_control import check_cancelled
 import os
 import shutil
 import tempfile
@@ -30,7 +31,7 @@ def save_json(path, data):
             os.unlink(temporary)
 
 
-def prepare(records, source, destination, workspace):
+def prepare(records, source, destination, workspace, strategy="date", cancelled=None):
     source = Path(source).resolve(strict=True)
     destination = Path(destination).resolve()
     workspace = Path(workspace)
@@ -42,12 +43,13 @@ def prepare(records, source, destination, workspace):
         raise ValueError("Source and destination overlap")
 
     for record in records:
+        check_cancelled(cancelled)
         path = Path(record["path"]).resolve(strict=True)
 
         if not path.is_relative_to(source):
             raise ValueError("Inventory contains an invalid source path")
 
-    entries = build_plan(records, destination)
+    entries = build_plan(records, destination, strategy=strategy, cancelled=cancelled)
 
     summary = {
         "files": len(entries),
@@ -68,6 +70,7 @@ def prepare(records, source, destination, workspace):
         "id": uuid.uuid4().hex,
         "source": str(source),
         "destination": str(destination),
+        "strategy": strategy,
         "summary": summary,
         "entries": entries,
     }
@@ -77,7 +80,7 @@ def prepare(records, source, destination, workspace):
     return plan
 
 
-def apply(plan_id, workspace):
+def apply(plan_id, workspace, progress=None, cancelled=None):
     workspace = Path(workspace)
     plan = json.loads(
         (workspace / "offline-plan.json").read_text()
@@ -100,12 +103,17 @@ def apply(plan_id, workspace):
         plan["entries"],
         plan["source"],
         plan["destination"],
+        progress=progress,
+        cancelled=cancelled,
     )
 
     report = {
         "id": plan["id"],
         "summary": plan["summary"],
         "results": results,
+        "status": "complete" if len(results) == len(plan["entries"]) else "cancelled",
+        "processed": len(results),
+        "remaining": len(plan["entries"]) - len(results),
     }
 
     save_json(

@@ -21,6 +21,7 @@ except ImportError:
 
 sys.path.insert(0, os.path.dirname(__file__))
 from common import DATA, IMG, THUMBS, VID, save
+from photo_metadata import find_sidecar, gps_from_exif, takeout_gps
 
 ap = argparse.ArgumentParser()
 ap.add_argument("source")
@@ -36,20 +37,6 @@ for d in (THUMBS, MINI):
     if os.path.isdir(d):
         shutil.rmtree(d)
     os.makedirs(d)
-
-
-def sidecar(path):
-    """Google Takeout writes '<file>.json' or '<file>.supplemental-metadata.json' (often truncated)."""
-    d, name = os.path.split(path)
-    m = re.match(r"(.*?)(\(\d+\))(\.\w+)$", name)  # IMG_1(1).JPG -> IMG_1.JPG...(1).json
-    for f in os.listdir(d):
-        if not f.endswith(".json"):
-            continue
-        if m and f.startswith(m.group(1) + m.group(3)) and f.endswith(m.group(2) + ".json"):
-            return os.path.join(d, f)
-        if not m and f.startswith(name + ".") and not re.search(r"\(\d+\)\.json$", f):
-            return os.path.join(d, f)
-    return None
 
 
 def sha(path):
@@ -107,6 +94,12 @@ def process(args):
                 rec["w"], rec["h"] = im.size
                 try:
                     exif = im.getexif()
+                    coordinates = gps_from_exif(exif)
+
+                    if coordinates:
+                        rec["geo"] = coordinates
+                        rec["geo_source"] = "exif"
+
                     details = exif.get_ifd(34665)
                     created = (
                         details.get(36867)
@@ -127,21 +120,53 @@ def process(args):
         rec["error"] = str(e)[:200]
         Image.new("RGB", (256, 256), (230, 228, 222)).save(thumb)
         Image.new("RGB", (72, 72), (230, 228, 222)).save(os.path.join(MINI, f"{i}.jpg"))
-    sc = sidecar(path)
+    sc = find_sidecar(path)
     if sc:
         try:
-            j = json.load(open(sc))
-            rec["taken"] = int(j.get("photoTakenTime", {}).get("timestamp", 0)) or None
-            g = j.get("geoData") or {}
-            if g.get("latitude"):
-                rec["geo"] = [g["latitude"], g["longitude"]]
+            with open(sc) as f:
+                j = json.load(f)
+
+            try:
+                rec["taken"] = int(
+                    j.get("photoTakenTime", {}).get("timestamp", 0)
+                ) or None
+            except (TypeError, ValueError):
+                pass
+
+            coordinates = takeout_gps(j)
+
+            if coordinates and not rec.get("geo"):
+                rec["geo"] = coordinates
+                rec["geo_source"] = "takeout"
         except Exception:
             pass
     return rec
 
 
-files = sorted(os.path.join(dp, f) for dp, _, fs in os.walk(src) for f in fs
-               if os.path.splitext(f)[1].lower() in IMG | VID and not f.startswith("._"))
+from pathlib import Path
+from path_policy import allowed_parts
+
+files = []
+
+for dp, dirs, names in os.walk(src, followlinks=False):
+    dirs[:] = [
+        d for d in dirs
+        if allowed_parts(Path(dp, d).parts)
+        and not os.path.islink(os.path.join(dp, d))
+    ]
+
+    for name in names:
+        path = os.path.join(dp, name)
+
+        if (
+            not name.startswith(".")
+            and os.path.splitext(name)[1].lower() in IMG | VID
+            and not os.path.islink(path)
+        ):
+            files.append(path)
+
+files.sort()
+
 if not files:
     sys.exit("No photos or videos found in that folder.")
 if args.limit and args.limit < len(files):
@@ -150,11 +175,18 @@ print(f"Scanning {len(files)} files...", flush=True)
 if not HAS_FFMPEG and any(os.path.splitext(f)[1].lower() in VID for f in files):
     print("  note: ffmpeg not installed, videos will get grey previews (Mac: brew install ffmpeg)")
 
-with ThreadPoolExecutor(8) as ex:
+try:
+    workers = max(1, min(8, int(os.environ.get("PHOTO_SCAN_WORKERS", "2"))))
+except ValueError:
+    workers = 2
+
+print(f"Scanner workers: {workers}", flush=True)
+
+with ThreadPoolExecutor(workers) as ex:
     recs = []
     for n, r in enumerate(ex.map(process, enumerate(files)), 1):
         recs.append(r)
-        if n % 20 == 0 or n == len(files):
+        if n == 1 or n % 5 == 0 or n == len(files):
             print(f"PROGRESS {n} {len(files)}", flush=True)
         if n % 200 == 0:
             print(f"  {n}/{len(files)}", flush=True)

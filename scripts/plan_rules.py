@@ -1,10 +1,16 @@
 """Generate an offline organization plan without copying photos."""
 
 import hashlib
+from job_control import check_cancelled
 import os
 from pathlib import Path
 
-from rules import destination_folder
+from rules import (
+    destination_folder,
+    location_destination_folder,
+    content_destination_folder,
+    hybrid_destination_folder,
+)
 
 
 def file_hash(path):
@@ -15,20 +21,36 @@ def file_hash(path):
     return h.hexdigest()
 
 
-def build_plan(records, destination):
+def build_plan(records, destination, strategy="date", places=None, cancelled=None):
+
+    if strategy not in ("date", "location", "content", "hybrid"):
+        raise ValueError("Unsupported organization strategy")
+
+    if strategy in ("location", "hybrid") and places is None:
+        from geo_places import GeoPlaces
+        places = GeoPlaces()
+
     destination = Path(destination).resolve()
     seen_hashes = {}
     reserved = set()
     plan = []
 
     for record in records:
+        check_cancelled(cancelled)
         name = record["name"]
 
         if Path(name).name != name or name in (".", ".."):
             raise ValueError(f"Invalid filename: {name}")
 
         digest = record["sha256"]
-        folder = destination_folder(record)
+        if strategy == "location":
+            folder = location_destination_folder(record, places)
+        elif strategy == "content":
+            folder = content_destination_folder(record)
+        elif strategy == "hybrid":
+            folder = hybrid_destination_folder(record, places)
+        else:
+            folder = destination_folder(record)
 
         entry = {
             "id": record["id"],

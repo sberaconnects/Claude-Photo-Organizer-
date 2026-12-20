@@ -1,3 +1,8 @@
 pillow>=10.0
 pillow-heif>=0.16
 imagehash>=4.3
+
+onnxruntime==1.32.0
+tokenizers==0.23.3
+numpy==2.5.5
+scipy==1.18.1
