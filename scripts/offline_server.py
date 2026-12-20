@@ -11,6 +11,7 @@ from urllib.parse import urlparse, parse_qs
 
 from common import DATA, WORK, ROOT, load
 from offline_workflow import prepare, apply, save_json
+from visualization import visual_density, visual_sample, preview_window
 
 
 from auth import load_config, authorized
@@ -208,7 +209,7 @@ def restore_job():
         print(state["message"], flush=True)
 
 
-def begin_copy(plan_id):
+def begin_copy(plan_id, visual_limit=192):
     global current_plan
 
     current_plan = load_saved_plan(state)
@@ -221,6 +222,7 @@ def begin_copy(plan_id):
     update(
         status="copying",
         resume_kind="copy",
+        visual_limit=visual_density(visual_limit),
         stop_requested=False,
         message="Copying and verifying",
         done=0,
@@ -278,7 +280,12 @@ def scan_job(source, destination, limit, strategy="date"):
 
                 if line.startswith("PROGRESS "):
                     _, done, total = line.split()
-                    update(done=int(done), total=int(total))
+                    update(
+                        done=int(done),
+                        total=int(total),
+                        scanned_done=int(done),
+                        scanned_total=int(total),
+                    )
                 else:
                     update(message=line)
 
@@ -384,10 +391,11 @@ def scan_job(source, destination, limit, strategy="date"):
 def copy_job(plan_id):
     try:
         entries = current_plan["entries"]
-        step = max(1, (len(entries) + 95) // 96)
-
         sample_ids = {
-            entry["id"] for entry in entries[::step][:96]
+            entry["id"]
+            for entry in visual_sample(
+                entries, state.get("visual_limit", 192)
+            )
         }
 
         def progress(entry, done, total):
@@ -539,13 +547,14 @@ class Handler(BaseHTTPRequestHandler):
                     if state["status"] not in ("scanning", "planning"):
                         return self.send_json({"id": None, "items": []})
 
-                    done = int(state.get("done", 0))
+                    done = int(state.get("scanned_done", 0))
+                    limit = visual_density(query.get("limit", [192])[0])
 
                     return self.send_json({
                         "id": state.get("scan_id"),
                         "done": done,
-                        "total": state.get("total", 0),
-                        "items": list(range(min(done, 96))),
+                        "total": state.get("scanned_total", 0),
+                        "items": list(range(max(0, done - limit), done)),
                     })
 
             if url.path.startswith("/api/live-thumb/"):
@@ -557,7 +566,7 @@ class Handler(BaseHTTPRequestHandler):
 
                     item_id = int(url.path.rsplit("/", 1)[-1])
 
-                    if not 0 <= item_id < min(state.get("done", 0), 96):
+                    if not 0 <= item_id < state.get("scanned_done", 0):
                         return self.send_json({"error": "Not found"}, 404)
 
                     thumbnail = Path(DATA) / "mini" / f"{item_id}.jpg"
@@ -577,28 +586,53 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:
                     if current_plan is None:
                         return self.send_json({
-                            "items": [], "groups": {}
+                            "id": None,
+                            "items": [],
+                            "groups": {},
+                            "total": 0,
+                            "next_offset": 0,
                         })
 
                     entries = current_plan["entries"]
-                    groups = {}
 
                     def group(entry):
                         if entry["status"] == "duplicate":
                             return "Duplicates"
                         return Path(entry["target"]).parent.as_posix()
 
-                    for entry in entries:
-                        name = group(entry)
-                        groups[name] = groups.get(name, 0) + 1
+                    if "_visual_groups" not in current_plan:
+                        groups = {}
 
-                    # At most 96 thumbnails spread across the library.
-                    step = max(1, (len(entries) + 95) // 96)
-                    sample = entries[::step][:96]
+                        for entry in entries:
+                            name = group(entry)
+                            groups[name] = groups.get(name, 0) + 1
+
+                        current_plan["_visual_groups"] = groups
+
+                    mode = query.get("mode", ["preview"])[0]
+
+                    if mode == "copy":
+                        sample = visual_sample(
+                            entries,
+                            state.get("visual_limit", 192),
+                        )
+                        next_offset = 0
+
+                    elif mode == "preview":
+                        sample, next_offset = preview_window(
+                            entries,
+                            query.get("limit", [192])[0],
+                            query.get("offset", [0])[0],
+                        )
+
+                    else:
+                        raise ValueError("Invalid visualization mode")
 
                     return self.send_json({
                         "id": current_plan["id"],
-                        "groups": groups,
+                        "groups": current_plan["_visual_groups"],
+                        "total": len(entries),
+                        "next_offset": next_offset,
                         "items": [
                             {
                                 "id": entry["id"],
@@ -620,15 +654,13 @@ class Handler(BaseHTTPRequestHandler):
 
                     item_id = int(url.path.rsplit("/", 1)[-1])
 
-                    entries = current_plan["entries"]
-                    step = max(1, (len(entries) + 95) // 96)
+                    if "_visual_ids" not in current_plan:
+                        current_plan["_visual_ids"] = {
+                            entry["id"]
+                            for entry in current_plan["entries"]
+                        }
 
-                    allowed = {
-                        entry["id"]
-                        for entry in entries[::step][:96]
-                    }
-
-                    if item_id not in allowed:
+                    if item_id not in current_plan["_visual_ids"]:
                         return self.send_json({"error": "Not found"}, 404)
 
                     thumbnail = Path(DATA) / "mini" / f"{item_id}.jpg"
@@ -823,6 +855,8 @@ class Handler(BaseHTTPRequestHandler):
                         status="scanning",
                         resume_kind="scan",
                         scan_id=uuid4().hex,
+                        scanned_done=0,
+                        scanned_total=0,
                         source=str(source.relative_to(SOURCES)),
                         destination=str(dest.relative_to(DESTINATION)),
                         strategy=strategy,
@@ -861,6 +895,8 @@ class Handler(BaseHTTPRequestHandler):
                             status="scanning",
                             resume_kind="scan",
                             scan_id=uuid4().hex,
+                            scanned_done=0,
+                            scanned_total=0,
                             plan_id=None,
                             summary=None,
                             done=0,
@@ -876,7 +912,10 @@ class Handler(BaseHTTPRequestHandler):
                         ).start()
 
                     elif kind == "copy":
-                        begin_copy(state["plan_id"])
+                        begin_copy(
+                            state["plan_id"],
+                            body.get("visual_limit", 192),
+                        )
 
                     else:
                         raise ValueError("Job cannot be resumed")
@@ -891,7 +930,10 @@ class Handler(BaseHTTPRequestHandler):
                     ):
                         raise ValueError("No matching plan awaiting approval")
 
-                    begin_copy(plan_id)
+                    begin_copy(
+                        plan_id,
+                        body.get("visual_limit", 192),
+                    )
 
                 else:
                     return self.send_json({"error": "Not found"}, 404)

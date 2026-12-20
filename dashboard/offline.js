@@ -529,7 +529,7 @@ async function syncVisualization(state) {
 
     if (mode === "preview") {
       $("visualization").querySelector(".viz-header p").textContent =
-        `${globeTiles.length} visible · ${data.total.toLocaleString()} total files`;
+        `${globeTiles.length} visible · ${Number(data.total ?? state.summary?.files ?? data.items.length).toLocaleString()} total files`;
     }
 
   } finally {
@@ -888,7 +888,7 @@ function paintLiveGlobe(data) {
   }
 
   $("liveScanCount").textContent =
-    `${data.done.toLocaleString()} of ${data.total || "?"} scanned`;
+    `${Number(data.done ?? 0).toLocaleString()} of ${data.total || "?"} scanned`;
 
   const wanted = new Set(data.items);
   const existing = new Set(globeTiles.map(tile => tile.id));

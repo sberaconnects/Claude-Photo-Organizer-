@@ -150,6 +150,18 @@ class JobRecoveryTests(unittest.TestCase):
 
         plan_id = ready["plan_id"]
 
+        visualization = self.api(
+            "/api/visualization?mode=preview&limit=48&offset=0"
+        )
+
+        self.assertEqual(visualization["id"], plan_id)
+        self.assertEqual(visualization["total"], 3)
+        self.assertEqual(visualization["next_offset"], 0)
+        self.assertEqual(len(visualization["items"]), 3)
+        self.assertEqual(sum(visualization["groups"].values()), 3)
+
+        print("PASS: Visualization API response contract")
+
         self.stop_server()
         restored = self.start_server()
 
