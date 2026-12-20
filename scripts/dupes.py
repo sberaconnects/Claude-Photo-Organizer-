@@ -5,13 +5,21 @@ burst shots, re-saved screenshots, resized copies. The biggest file in each grou
 the rest are listed in dashboard/data/dupes.json and later copied to _Review/duplicates/.
 Also writes work/duplicates.jpg so you can eyeball the groups before trusting them.
 """
-import os, sys
+import argparse, os, sys
 
 import imagehash
 from PIL import Image, ImageChops, ImageDraw
 
 sys.path.insert(0, os.path.dirname(__file__))
 from common import DATA, THUMBS, WORK, load, save
+
+parser = argparse.ArgumentParser()
+parser.add_argument(
+    "--exact-only",
+    action="store_true",
+    help="Skip expensive perceptual similarity comparisons",
+)
+args = parser.parse_args()
 
 recs = load(os.path.join(DATA, "inventory.json"))
 parent = {r["id"]: r["id"] for r in recs}
@@ -48,6 +56,10 @@ def pixels_differ(a, b):
 
 
 hashed = [(r["id"], r["kind"], imagehash.hex_to_hash(r["phash"])) for r in recs if r.get("phash") and "error" not in r]
+if args.exact_only:
+    hashed = []
+    print("Exact duplicate detection only.", flush=True)
+
 for i in range(len(hashed)):
     if i % 50 == 0:
         print(f"PROGRESS {i} {len(hashed)}", flush=True)

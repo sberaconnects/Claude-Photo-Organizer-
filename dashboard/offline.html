@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PhotoOrganizer</title>
+<link rel="stylesheet" href="/offline.css">
+</head>
+<body>
+<main>
+<header>
+  <div>
+    <h1>PhotoOrganizer</h1>
+    <p>Organize your photo library locally.</p>
+  </div>
+  <span class="badge">Offline mode</span>
+</header>
+
+<section class="card">
+  <h2>New organization job</h2>
+
+  <label for="source">Source folder</label>
+  <div class="field">
+    <input id="source" placeholder="Choose source folder">
+    <button id="browseSource">Browse</button>
+  </div>
+
+  <label for="destination">Destination folder</label>
+  <div class="field">
+    <input id="destination" placeholder="PhotoStorage-1 root">
+    <button id="browseDestination">Browse</button>
+  </div>
+
+  <label for="limit">Scan mode</label>
+  <select id="limit">
+    <option value="200">Test with 200 files</option>
+    <option value="0">Full collection</option>
+  </select>
+
+  <button class="primary" id="scan">Scan and preview</button>
+  <p class="muted">Original files are never moved or deleted.</p>
+</section>
+
+<section class="card">
+  <h2>Job status</h2>
+  <strong id="status">Idle</strong>
+  <progress id="progress" value="0" max="100"></progress>
+  <p id="message"></p>
+
+  <div class="stats">
+    <div><small>Files</small><strong id="files">0</strong></div>
+    <div><small>To copy</small><strong id="copies">0</strong></div>
+    <div><small>Duplicates</small><strong id="duplicates">0</strong></div>
+    <div><small>Already present</small><strong id="existing">0</strong></div>
+    <div><small>Required space</small><strong id="size">0 B</strong></div>
+  </div>
+
+  <button class="primary" id="approve" disabled>
+    Approve and copy
+  </button>
+</section>
+
+<section class="card" id="review" hidden>
+  <h2>Proposed file operations</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Operation</th><th>Source</th><th>Destination</th></tr>
+      </thead>
+      <tbody id="entries"></tbody>
+    </table>
+  </div>
+  <div class="field">
+    <button id="previous">Previous</button>
+    <span id="page"></span>
+    <button id="next">Next</button>
+  </div>
+</section>
+
+<dialog id="browser">
+  <h2>Choose folder</h2>
+  <p id="currentFolder"></p>
+  <div class="field">
+    <button id="up">Up</button>
+    <button class="primary" id="choose">Choose this folder</button>
+  </div>
+  <div id="folderList"></div>
+  <button id="closeBrowser">Cancel</button>
+</dialog>
+</main>
+<script src="/offline.js"></script>
+</body>
+</html>

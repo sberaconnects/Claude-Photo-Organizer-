@@ -69,9 +69,9 @@ def square(im, size=256):
 
 def video_info(path, thumb):
     if not HAS_FFMPEG:
-        return 0, 0, 0.0
+        return 0, 0, 0.0, None
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                        "stream=width,height:stream_tags=rotate:format=duration", "-of", "json", path],
+                        "stream=width,height:stream_tags=rotate,creation_time:format=duration:format_tags=creation_time", "-of", "json", path],
                        capture_output=True, text=True)
     j = json.loads(r.stdout or "{}")
     s = (j.get("streams") or [{}])[0]
@@ -81,7 +81,11 @@ def video_info(path, thumb):
     dur = float(j.get("format", {}).get("duration", 0) or 0)
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", "1" if dur > 2 else "0", "-i", path, "-frames:v", "1",
                     "-vf", "scale=256:256:force_original_aspect_ratio=increase,crop=256:256", thumb])
-    return w, h, dur
+    created = (
+        j.get("format", {}).get("tags", {}).get("creation_time")
+        or s.get("tags", {}).get("creation_time")
+    )
+    return w, h, dur, created
 
 
 def process(args):
@@ -93,12 +97,27 @@ def process(args):
     thumb = os.path.join(THUMBS, f"{i}.jpg")
     try:
         if kind == "video":
-            rec["w"], rec["h"], rec["duration"] = video_info(path, thumb)
+            rec["w"], rec["h"], rec["duration"], created = video_info(path, thumb)
+            if created:
+                rec["capture_date"] = created
             if not os.path.exists(thumb):  # no ffmpeg: grey placeholder so the dashboard still works
                 Image.new("RGB", (256, 256), (60, 60, 66)).save(thumb)
         else:
             with Image.open(path) as im:
                 rec["w"], rec["h"] = im.size
+                try:
+                    exif = im.getexif()
+                    details = exif.get_ifd(34665)
+                    created = (
+                        details.get(36867)
+                        or exif.get(36867)
+                        or details.get(36868)
+                        or exif.get(36868)
+                    )
+                    if created:
+                        rec["capture_date"] = str(created)
+                except Exception:
+                    pass
                 im.draft("RGB", (512, 512))
                 square(ImageOps.exif_transpose(im)).save(thumb, quality=80)
         with Image.open(thumb) as t:

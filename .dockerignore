@@ -1,0 +1,9 @@
+.git
+.env
+.venv
+.claude
+**/__pycache__
+dashboard/data
+dashboard/demo
+dashboard/peek
+work

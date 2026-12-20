@@ -1,0 +1,83 @@
+"""Generate an offline organization plan without copying photos."""
+
+import hashlib
+import os
+from pathlib import Path
+
+from rules import destination_folder
+
+
+def file_hash(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_plan(records, destination):
+    destination = Path(destination).resolve()
+    seen_hashes = {}
+    reserved = set()
+    plan = []
+
+    for record in records:
+        name = record["name"]
+
+        if Path(name).name != name or name in (".", ".."):
+            raise ValueError(f"Invalid filename: {name}")
+
+        digest = record["sha256"]
+        folder = destination_folder(record)
+
+        entry = {
+            "id": record["id"],
+            "source": record["path"],
+            "sha256": digest,
+            "bytes": record["bytes"],
+        }
+
+        if digest in seen_hashes:
+            entry.update(
+                status="duplicate",
+                target=seen_hashes[digest],
+            )
+            plan.append(entry)
+            continue
+
+        target = destination / folder / name
+        stem = target.stem
+        suffix = target.suffix
+        counter = 0
+
+        while True:
+            if not target.resolve().is_relative_to(destination):
+                raise ValueError("Target escapes destination folder")
+
+            if target not in reserved:
+                if not os.path.lexists(target):
+                    status = "copy"
+                    break
+
+                if (
+                    not target.is_symlink()
+                    and target.is_file()
+                    and target.stat().st_size == record["bytes"]
+                    and file_hash(target) == digest
+                ):
+                    status = "already_present"
+                    break
+
+            counter += 1
+            target = destination / folder / (
+                f"{stem}__{digest[:12]}_{counter}{suffix}"
+            )
+
+        reserved.add(target)
+        relative = str(target.relative_to(destination))
+        seen_hashes[digest] = relative
+
+        entry.update(status=status, target=relative)
+        plan.append(entry)
+
+    return plan
