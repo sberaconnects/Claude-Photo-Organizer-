@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from common import DATA, WORK, ROOT, load
-from offline_workflow import prepare, apply
+from offline_workflow import prepare, apply, save_json
 
 
 from auth import load_config, authorized
@@ -53,10 +53,17 @@ state = {
 current_plan = None
 stop_requested = threading.Event()
 scan_process = None
+JOB_STATE = Path(WORK) / "offline-job.json"
 
 
 def update(**values):
     with lock:
+        # Persist phase transitions, not every progress update.
+        if "status" in values:
+            snapshot = dict(state)
+            snapshot.update(values)
+            save_json(JOB_STATE, snapshot)
+
         state.update(values)
 
 
@@ -88,6 +95,146 @@ if DEFAULT_DESTINATION:
     if not default_folder.is_dir() or not os.access(default_folder, os.W_OK):
         raise RuntimeError("Default destination is not writable")
 
+
+
+def job_paths(job):
+    source = safe_path(SOURCES, job["source"])
+    destination = safe_path(DESTINATION, job["destination"])
+
+    if source == SOURCES or not source.is_dir():
+        raise ValueError("Saved source is unavailable")
+
+    if DEFAULT_DESTINATION and destination == DESTINATION:
+        raise ValueError("Select a writable destination drive")
+
+    if not writable_folder(destination):
+        raise ValueError("Saved destination is unavailable")
+
+    if job.get("strategy") not in ("date", "location", "content", "hybrid", "events"):
+        raise ValueError("Invalid saved strategy")
+
+    if job.get("limit") not in (0, 200):
+        raise ValueError("Invalid saved scan limit")
+
+    return source, destination
+
+
+def load_saved_plan(job):
+    source, destination = job_paths(job)
+
+    plan = json.loads(
+        (Path(WORK) / "offline-plan.json").read_text()
+    )
+
+    if (
+        not job.get("plan_id")
+        or plan["id"] != job["plan_id"]
+        or Path(plan["source"]) != source
+        or Path(plan["destination"]) != destination
+        or plan["strategy"] != job["strategy"]
+        or not isinstance(plan["entries"], list)
+    ):
+        raise ValueError("Saved plan does not match the job")
+
+    return plan
+
+
+def restore_job():
+    global current_plan
+
+    if not JOB_STATE.exists():
+        return
+
+    try:
+        saved = json.loads(JOB_STATE.read_text())
+
+        status = saved["status"]
+
+        if status == "idle":
+            state.clear()
+            state.update(saved)
+            return
+
+        if status not in (
+            "ready", "complete", "scanning", "planning",
+            "copying", "cancelled", "error", "interrupted"
+        ):
+            raise ValueError("Invalid saved job status")
+
+        job_paths(saved)
+
+        if status in ("scanning", "planning"):
+            saved["status"] = "interrupted"
+            saved["resume_kind"] = "scan"
+
+        elif status == "copying":
+            saved["status"] = "interrupted"
+            saved["resume_kind"] = "copy"
+
+        if (
+            saved["status"] in ("ready", "complete")
+            or saved.get("resume_kind") == "copy"
+        ):
+            current_plan = load_saved_plan(saved)
+        else:
+            current_plan = None
+
+        saved["stop_requested"] = False
+
+        if saved["status"] == "interrupted":
+            saved["message"] = (
+                "Previous job interrupted. Resume when ready."
+            )
+
+        state.clear()
+        update(**saved)
+
+        print(
+            f"Restored job: {saved['status']}",
+            flush=True,
+        )
+
+    except Exception as error:
+        current_plan = None
+
+        state.clear()
+        state.update(
+            status="error",
+            message=f"Cannot restore saved job: {error}",
+            done=0,
+            total=0,
+        )
+
+        print(state["message"], flush=True)
+
+
+def begin_copy(plan_id):
+    global current_plan
+
+    current_plan = load_saved_plan(state)
+
+    if plan_id != current_plan["id"]:
+        raise ValueError("Approval does not match saved plan")
+
+    stop_requested.clear()
+
+    update(
+        status="copying",
+        resume_kind="copy",
+        stop_requested=False,
+        message="Copying and verifying",
+        done=0,
+        total=len(current_plan["entries"]),
+        copied=0,
+        verified_skip=0,
+        verified_sample_ids=[],
+    )
+
+    threading.Thread(
+        target=copy_job,
+        args=(plan_id,),
+        daemon=True,
+    ).start()
 
 
 def terminate_scan():
@@ -154,7 +301,10 @@ def scan_job(source, destination, limit, strategy="date"):
             os.path.join(DATA, "inventory.json"), []
         )
 
-        if strategy in ("content", "hybrid"):
+        if strategy in ("content", "hybrid") or (
+            strategy == "events"
+            and os.environ.get("PHOTO_EVENTS_AI", "0") == "1"
+        ):
             from classify_inventory import annotate
 
             update(message="Classifying photos with local AI")
@@ -186,10 +336,21 @@ def scan_job(source, destination, limit, strategy="date"):
 
         check_cancelled(stop_requested.is_set)
 
+        update(message="Checking destination for existing photos")
+
+        def destination_progress(checked, hashed, cached):
+            update(
+                message=(
+                    f"Destination duplicates: {checked:,} checked, "
+                    f"{hashed:,} hashed, {cached:,} cached"
+                )
+            )
+
         plan = prepare(
             records, source, destination, WORK,
             strategy=strategy,
-            cancelled=stop_requested.is_set
+            cancelled=stop_requested.is_set,
+            destination_progress=destination_progress,
         )
 
         with lock:
@@ -197,6 +358,7 @@ def scan_job(source, destination, limit, strategy="date"):
             current_plan = plan
             update(
                 status="ready",
+                resume_kind=None,
                 plan_id=plan["id"],
                 summary=plan["summary"],
                 message="Review plan before copying",
@@ -248,6 +410,7 @@ def copy_job(plan_id):
         )
         update(
             status=report["status"],
+            resume_kind=None if report["status"] == "complete" else "copy",
             message=(
                 "Copy and verification completed"
                 if report["status"] == "complete"
@@ -641,7 +804,7 @@ class Handler(BaseHTTPRequestHandler):
 
                     strategy = body.get("strategy", "date")
 
-                    if strategy not in ("date", "location", "content", "hybrid"):
+                    if strategy not in ("date", "location", "content", "hybrid", "events"):
                         raise ValueError("Unsupported organization strategy")
 
                     if source == SOURCES or not source.is_dir():
@@ -658,6 +821,7 @@ class Handler(BaseHTTPRequestHandler):
 
                     update(
                         status="scanning",
+                        resume_kind="scan",
                         scan_id=uuid4().hex,
                         source=str(source.relative_to(SOURCES)),
                         destination=str(dest.relative_to(DESTINATION)),
@@ -674,6 +838,49 @@ class Handler(BaseHTTPRequestHandler):
                         daemon=True,
                     ).start()
 
+                elif self.path == "/api/resume":
+                    if (
+                        state["status"] not in (
+                            "interrupted", "cancelled", "error"
+                        )
+                        or body.get("scan_id") != state.get("scan_id")
+                    ):
+                        raise ValueError("No matching interrupted job")
+
+                    source, destination = job_paths(state)
+                    kind = state.get("resume_kind")
+
+                    if kind == "scan":
+                        current_plan = None
+                        stop_requested.clear()
+
+                        limit = state["limit"]
+                        strategy = state["strategy"]
+
+                        update(
+                            status="scanning",
+                            resume_kind="scan",
+                            scan_id=uuid4().hex,
+                            plan_id=None,
+                            summary=None,
+                            done=0,
+                            total=0,
+                            stop_requested=False,
+                            message="Resuming scan using cached results",
+                        )
+
+                        threading.Thread(
+                            target=scan_job,
+                            args=(source, destination, limit, strategy),
+                            daemon=True,
+                        ).start()
+
+                    elif kind == "copy":
+                        begin_copy(state["plan_id"])
+
+                    else:
+                        raise ValueError("Job cannot be resumed")
+
                 elif self.path == "/api/approve":
                     plan_id = body.get("plan_id")
 
@@ -684,21 +891,7 @@ class Handler(BaseHTTPRequestHandler):
                     ):
                         raise ValueError("No matching plan awaiting approval")
 
-                    update(
-                        status="copying",
-                        message="Copying and verifying",
-                        done=0,
-                        total=len(current_plan["entries"]),
-                        copied=0,
-                        verified_skip=0,
-                        verified_sample_ids=[],
-                    )
-
-                    threading.Thread(
-                        target=copy_job,
-                        args=(plan_id,),
-                        daemon=True,
-                    ).start()
+                    begin_copy(plan_id)
 
                 else:
                     return self.send_json({"error": "Not found"}, 404)
@@ -710,5 +903,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    restore_job()
     print(f"Offline PhotoOrganizer: {HOST}:{PORT}", flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id);
 let planId = null, offset = 0, total = 0;
 let renderedStatus = null;
+let resumeKind = null;
 let shownJob = null;
 let refreshVersion = 0;
 let folderKind = "source", folderPath = "";
@@ -119,6 +120,24 @@ $("scan").onclick = async () => {
 };
 
 $("approve").onclick = async () => {
+
+  if (resumeKind) {
+    if (!confirm("Resume the interrupted job?")) return;
+
+    try {
+      await api("/api/resume", {
+        scan_id: shownJob,
+        visual_limit: globeDensity()
+      });
+
+      await refresh();
+    } catch (error) {
+      showError(error);
+    }
+
+    return;
+  }
+
   if (!planId || !confirm("Copy files according to the reviewed plan?")) return;
 
   try {
@@ -184,7 +203,18 @@ async function refresh() {
   ]) {
     $(id).disabled = locked || uploading;
   }
-  $("approve").disabled = state.status !== "ready" || uploading;
+  resumeKind = ["interrupted", "cancelled", "error"].includes(state.status)
+    && ["scan", "copy"].includes(state.resume_kind)
+      ? state.resume_kind
+      : null;
+
+  $("approve").textContent =
+    resumeKind === "scan" ? "Resume scan" :
+    resumeKind === "copy" ? "Resume copy" :
+    "Approve and copy";
+
+  $("approve").disabled =
+    (state.status !== "ready" && !resumeKind) || uploading;
 
   $("progress").value = state.status === "complete" ? 100 :
     state.total ? 100 * state.done / state.total : 0;
@@ -244,8 +274,8 @@ $("stopJob").onclick = async () => {
 
 $("newJob").onclick = async () => {
   if (
-    renderedStatus === "ready" &&
-    !confirm("Discard the current preview and start a new job?")
+    (renderedStatus === "ready" || resumeKind) &&
+    !confirm("Discard this job and start a new one? Completed copies will remain.")
   ) return;
 
   try {

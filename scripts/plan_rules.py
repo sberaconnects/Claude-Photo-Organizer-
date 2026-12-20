@@ -21,17 +21,37 @@ def file_hash(path):
     return h.hexdigest()
 
 
-def build_plan(records, destination, strategy="date", places=None, cancelled=None):
+def build_plan(records, destination, strategy="date", places=None,
+               cancelled=None, existing_hashes=None):
 
-    if strategy not in ("date", "location", "content", "hybrid"):
+    if strategy not in ("date", "location", "content", "hybrid", "events"):
         raise ValueError("Unsupported organization strategy")
 
     if strategy in ("location", "hybrid") and places is None:
         from geo_places import GeoPlaces
         places = GeoPlaces()
 
+    event_folders = {}
+
+    if strategy == "events":
+        from event_rules import build_event_folders
+
+        if places is None:
+            try:
+                from geo_places import GeoPlaces
+                places = GeoPlaces()
+            except (FileNotFoundError, ImportError):
+                places = None
+
+        event_folders = build_event_folders(
+            records,
+            places=places,
+            cancelled=cancelled,
+        )
+
     destination = Path(destination).resolve()
     seen_hashes = {}
+    existing_hashes = existing_hashes or {}
     reserved = set()
     plan = []
 
@@ -43,7 +63,12 @@ def build_plan(records, destination, strategy="date", places=None, cancelled=Non
             raise ValueError(f"Invalid filename: {name}")
 
         digest = record["sha256"]
-        if strategy == "location":
+        if strategy == "events":
+            folder = event_folders.get(
+                record["id"]
+            ) or destination_folder(record)
+
+        elif strategy == "location":
             folder = location_destination_folder(record, places)
         elif strategy == "content":
             folder = content_destination_folder(record)
@@ -64,6 +89,25 @@ def build_plan(records, destination, strategy="date", places=None, cancelled=Non
                 status="duplicate",
                 target=seen_hashes[digest],
             )
+            plan.append(entry)
+            continue
+
+        if digest in existing_hashes:
+            relative = existing_hashes[digest]
+            target = destination / relative
+
+            if not target.resolve().is_relative_to(destination):
+                raise ValueError("Indexed target escapes destination")
+
+            reserved.add(target)
+            seen_hashes[digest] = relative
+
+            entry.update(
+                status="already_present",
+                target=relative,
+                match="destination_index",
+            )
+
             plan.append(entry)
             continue
 

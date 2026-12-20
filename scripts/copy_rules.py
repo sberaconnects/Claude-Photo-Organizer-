@@ -38,7 +38,12 @@ def execute_plan(plan, source_root, destination, progress=None, cancelled=None):
         if not target.resolve().is_relative_to(destination):
             raise ValueError("Target outside destination")
 
-        if entry["status"] in ("duplicate", "already_present"):
+        existing_copy = (
+            entry["status"] == "copy"
+            and (target.exists() or target.is_symlink())
+        )
+
+        if entry["status"] in ("duplicate", "already_present") or existing_copy:
             if file_hash(source) != digest:
                 raise RuntimeError(f"Source changed: {source}")
 

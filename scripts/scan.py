@@ -20,14 +20,17 @@ except ImportError:
     pass
 
 sys.path.insert(0, os.path.dirname(__file__))
-from common import DATA, IMG, THUMBS, VID, save
+from common import DATA, IMG, THUMBS, VID, WORK, save
 from photo_metadata import find_sidecar, gps_from_exif, takeout_gps
+from scan_cache import ScanCache, fingerprint, cache_version
 
 ap = argparse.ArgumentParser()
 ap.add_argument("source")
 ap.add_argument("--limit", type=int, default=0, help="only scan a random sample of N files")
+ap.add_argument("--no-cache", action="store_true",
+                help="perform a fresh scan without using cached results")
 args = ap.parse_args()
-src = os.path.expanduser(args.source)
+src = os.path.abspath(os.path.expanduser(args.source))
 if not os.path.isdir(src):
     sys.exit(f"Folder not found: {src}")
 
@@ -75,8 +78,7 @@ def video_info(path, thumb):
     return w, h, dur, created
 
 
-def process(args):
-    i, path = args
+def process_uncached(i, path, sc):
     ext = os.path.splitext(path)[1].lower()
     kind = "video" if ext in VID else "photo"
     rec = {"id": i, "path": path, "name": os.path.basename(path), "ext": ext, "kind": kind,
@@ -120,7 +122,6 @@ def process(args):
         rec["error"] = str(e)[:200]
         Image.new("RGB", (256, 256), (230, 228, 222)).save(thumb)
         Image.new("RGB", (72, 72), (230, 228, 222)).save(os.path.join(MINI, f"{i}.jpg"))
-    sc = find_sidecar(path)
     if sc:
         try:
             with open(sc) as f:
@@ -141,6 +142,51 @@ def process(args):
         except Exception:
             pass
     return rec
+
+
+def process(args):
+    i, path = args
+    sc = find_sidecar(path)
+
+    before = fingerprint(path, sc)
+
+    thumb = os.path.join(THUMBS, f"{i}.jpg")
+    mini = os.path.join(MINI, f"{i}.jpg")
+
+    cached = cache.get(path, before) if cache else None
+
+    if cached:
+        record, thumbnail, small = cached
+
+        record["id"] = i
+        record["path"] = path
+
+        with open(thumb, "wb") as f:
+            f.write(thumbnail)
+
+        with open(mini, "wb") as f:
+            f.write(small)
+
+    else:
+        record = process_uncached(i, path, sc)
+
+    after = fingerprint(path, find_sidecar(path))
+
+    if before != after:
+        raise RuntimeError(
+            f"Source changed during scanning: {path}"
+        )
+
+    if cache and not cached and not record.get("error"):
+        with open(thumb, "rb") as f:
+            thumbnail = f.read()
+
+        with open(mini, "rb") as f:
+            small = f.read()
+
+        cache.put(path, before, record, thumbnail, small)
+
+    return record
 
 
 from pathlib import Path
@@ -182,14 +228,31 @@ except ValueError:
 
 print(f"Scanner workers: {workers}", flush=True)
 
-with ThreadPoolExecutor(workers) as ex:
-    recs = []
-    for n, r in enumerate(ex.map(process, enumerate(files)), 1):
-        recs.append(r)
-        if n == 1 or n % 5 == 0 or n == len(files):
-            print(f"PROGRESS {n} {len(files)}", flush=True)
-        if n % 200 == 0:
-            print(f"  {n}/{len(files)}", flush=True)
+cache = None
+
+if not args.no_cache and os.environ.get("PHOTO_SCAN_CACHE", "1") != "0":
+    cache = ScanCache(
+        Path(WORK) / "scan-cache.sqlite3",
+        cache_version(HAS_FFMPEG),
+    )
+
+try:
+    with ThreadPoolExecutor(workers) as ex:
+        recs = []
+        for n, r in enumerate(ex.map(process, enumerate(files)), 1):
+            recs.append(r)
+            if n == 1 or n % 5 == 0 or n == len(files):
+                print(f"PROGRESS {n} {len(files)}", flush=True)
+            if n % 200 == 0:
+                print(f"  {n}/{len(files)}", flush=True)
+
+finally:
+    if cache:
+        print(
+            f"Cache: {cache.hits} hits, {cache.misses} misses",
+            flush=True,
+        )
+        cache.close()
 
 save(os.path.join(DATA, "inventory.json"), recs)
 save(os.path.join(DATA, "source.json"), {"source": src, "limit": args.limit})

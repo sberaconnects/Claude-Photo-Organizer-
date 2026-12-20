@@ -10,6 +10,7 @@ from pathlib import Path
 
 from plan_rules import build_plan
 from copy_rules import execute_plan
+from destination_index import index_destination
 
 
 def save_json(path, data):
@@ -31,7 +32,8 @@ def save_json(path, data):
             os.unlink(temporary)
 
 
-def prepare(records, source, destination, workspace, strategy="date", cancelled=None):
+def prepare(records, source, destination, workspace,
+            strategy="date", cancelled=None, destination_progress=None):
     source = Path(source).resolve(strict=True)
     destination = Path(destination).resolve()
     workspace = Path(workspace)
@@ -49,7 +51,21 @@ def prepare(records, source, destination, workspace, strategy="date", cancelled=
         if not path.is_relative_to(source):
             raise ValueError("Inventory contains an invalid source path")
 
-    entries = build_plan(records, destination, strategy=strategy, cancelled=cancelled)
+    existing_hashes = index_destination(
+        destination,
+        workspace,
+        records,
+        cancelled=cancelled,
+        progress=destination_progress,
+    )
+
+    entries = build_plan(
+        records,
+        destination,
+        strategy=strategy,
+        cancelled=cancelled,
+        existing_hashes=existing_hashes,
+    )
 
     summary = {
         "files": len(entries),
@@ -96,7 +112,25 @@ def apply(plan_id, workspace, progress=None, cancelled=None):
 
     free = shutil.disk_usage(existing).free
 
-    if plan["summary"]["copy_bytes"] > free:
+    destination = Path(plan["destination"]).resolve(strict=True)
+    remaining_bytes = 0
+
+    for entry in plan["entries"]:
+        if entry["status"] != "copy":
+            continue
+
+        target = destination / entry["target"]
+
+        if not target.resolve().is_relative_to(destination):
+            raise ValueError("Target outside destination")
+
+        if target.is_symlink():
+            raise ValueError(f"Symbolic link at destination: {target}")
+
+        if not target.exists():
+            remaining_bytes += entry["bytes"]
+
+    if remaining_bytes > free:
         raise RuntimeError("Not enough free destination space")
 
     results = execute_plan(
