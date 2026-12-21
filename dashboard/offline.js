@@ -179,11 +179,30 @@ async function refresh() {
   }
 
   renderedStatus = state.status;
-  const busy = ["scanning", "planning", "copying"].includes(state.status);
+  const busy = [
+    "scanning", "planning", "copying", "awaiting_decision"
+  ].includes(state.status);
 
   $("status").textContent = state.status;
   $("message").textContent = state.message || "";
   renderPipeline(state);
+  renderCopyDecision(state);
+
+  $("discardFailedJob").hidden =
+    state.status !== "error" || Boolean(state.resume_kind);
+
+  $("copyFailureReport").hidden =
+    !state.plan_id ||
+    !(
+      state.failed ||
+      ["error", "awaiting_decision", "complete_with_errors"]
+        .includes(state.status)
+    );
+
+  if (state.plan_id) {
+    $("copyFailureReport").href =
+      "/api/failures?plan=" + encodeURIComponent(state.plan_id);
+  }
   $("scan").disabled = locked || uploading;
   $("newJob").disabled = busy || uploading || !locked;
   $("stopJob").disabled = !busy || Boolean(state.stop_requested);
@@ -203,34 +222,59 @@ async function refresh() {
   ]) {
     $(id).disabled = locked || uploading;
   }
-  resumeKind = ["interrupted", "cancelled", "error"].includes(state.status)
+  resumeKind = ["interrupted", "cancelled", "error", "complete_with_errors"]
+      .includes(state.status)
     && ["scan", "copy"].includes(state.resume_kind)
       ? state.resume_kind
       : null;
 
   $("approve").textContent =
     resumeKind === "scan" ? "Resume scan" :
-    resumeKind === "copy" ? "Resume copy" :
+    resumeKind === "copy"
+      ? (state.status === "complete_with_errors"
+        ? "Retry failed files"
+        : "Resume copy")
+      :
     "Approve and copy";
 
   $("approve").disabled =
     (state.status !== "ready" && !resumeKind) || uploading;
 
-  $("progress").value = state.status === "complete" ? 100 :
+  if (
+    ["copying", "complete", "complete_with_errors"].includes(state.status) &&
+    !state.stop_requested &&
+    state.checkpoint_hits !== undefined
+  ) {
+    const n = value => Number(value || 0).toLocaleString();
+
+    $("message").textContent =
+      `${n(state.done)} / ${n(state.total)} processed · ` +
+      `${n(state.copied)} newly copied · ` +
+      `${n(state.rehashed_existing)} reverified · ` +
+      `${n(state.checkpoint_hits)} checkpoints reused · ` +
+      `${n(state.failed)} failed` +
+      (state.saved_checkpoints
+        ? ` · ${n(state.saved_checkpoints)} saved checkpoints`
+        : "");
+  }
+
+  $("progress").value =
+    ["complete", "complete_with_errors"].includes(state.status) ? 100 :
     state.total ? 100 * state.done / state.total : 0;
 
   if (state.summary) {
     $("files").textContent = state.summary.files;
     const copying =
-      ["copying", "complete"].includes(state.status) ||
-      (state.status === "cancelled" && state.copied !== undefined);
+      ["copying", "awaiting_decision", "complete", "complete_with_errors"]
+        .includes(state.status) ||
+      state.resume_kind === "copy";
 
     $("copies").textContent = copying
-      ? (state.copied ?? state.summary.copy)
+      ? (state.copy_targets_verified ?? state.copied ?? 0)
       : state.summary.copy;
 
     $("copies").previousElementSibling.textContent =
-      copying ? "Copied" : "To copy";
+      copying ? "Copy targets verified" : "To copy";
     $("duplicates").textContent = state.summary.duplicates;
     $("existing").textContent = state.summary.already_present;
     $("size").textContent = formatBytes(state.summary.copy_bytes);
@@ -274,7 +318,8 @@ $("stopJob").onclick = async () => {
 
 $("newJob").onclick = async () => {
   if (
-    (renderedStatus === "ready" || resumeKind) &&
+    (["ready", "error", "complete_with_errors"].includes(renderedStatus)
+      || resumeKind) &&
     !confirm("Discard this job and start a new one? Completed copies will remain.")
   ) return;
 
@@ -286,6 +331,83 @@ $("newJob").onclick = async () => {
     showError(error);
   }
 };
+
+let pendingDecision = null;
+let decisionSubmitting = false;
+
+const copyDialog = $("copyErrorDialog");
+
+copyDialog.addEventListener("cancel", event => {
+  event.preventDefault();
+});
+
+function decisionButtons(disabled) {
+  copyDialog.querySelectorAll("[data-copy-action]")
+    .forEach(button => button.disabled = disabled);
+}
+
+function renderCopyDecision(state) {
+  const pending = state.pending_error;
+
+  if (state.status !== "awaiting_decision" || !pending) {
+    if (copyDialog.open) copyDialog.close();
+
+    pendingDecision = null;
+    decisionSubmitting = false;
+    return;
+  }
+
+  if (pendingDecision?.token !== pending.token) {
+    pendingDecision = {
+      token: pending.token,
+      scan_id: state.scan_id,
+      plan_id: state.plan_id
+    };
+
+    decisionSubmitting = false;
+
+    $("decisionRequestError").textContent = "";
+  }
+
+  $("decisionFilename").textContent = pending.source;
+  $("decisionError").textContent = pending.error;
+
+  $("decisionProgress").textContent =
+    `${state.done || 0} / ${state.total || 0} files processed`;
+
+  decisionButtons(decisionSubmitting || Boolean(state.stop_requested));
+
+  if (!copyDialog.open) copyDialog.showModal();
+}
+
+async function submitCopyDecision(action) {
+  if (!pendingDecision || decisionSubmitting) return;
+
+  decisionSubmitting = true;
+  decisionButtons(true);
+
+  try {
+    await api("/api/error-action", {
+      ...pendingDecision,
+      action
+    });
+
+    await refresh();
+
+  } catch (error) {
+    decisionSubmitting = false;
+    decisionButtons(false);
+    $("decisionRequestError").textContent = error.message;
+  }
+}
+
+copyDialog.querySelectorAll("[data-copy-action]")
+  .forEach(button => {
+    button.onclick = () =>
+      submitCopyDecision(button.dataset.copyAction);
+  });
+
+$("discardFailedJob").onclick = () => $("newJob").click();
 
 refresh().catch(showError);
 setInterval(() => refresh().catch(showError), 1500);
@@ -451,7 +573,9 @@ async function syncVisualization(state) {
     return;
   }
 
-  const valid = ["ready", "copying", "complete"].includes(state.status);
+  const valid = [
+    "ready", "copying", "awaiting_decision", "complete", "complete_with_errors"
+  ].includes(state.status);
 
   if (!valid) {
     $("visualization").hidden = true;
@@ -979,7 +1103,9 @@ function syncVerifiedFlights(state) {
     return;
   }
 
-  if (!["copying", "complete"].includes(state.status)) return;
+  if (![
+    "copying", "awaiting_decision", "complete", "complete_with_errors"
+  ].includes(state.status)) return;
   if (
     !state.plan_id ||
     visualPlanId !== state.plan_id ||
@@ -1039,13 +1165,19 @@ function syncVerifiedFlights(state) {
   $("visualization").querySelector("h2").textContent =
     state.status === "complete"
       ? "Organization complete"
-      : "Organizing your photo library";
+      : state.status === "complete_with_errors"
+        ? "Completed with file errors"
+        : state.status === "awaiting_decision"
+          ? "Awaiting your decision"
+          : "Organizing your photo library";
 
   $("visualization").querySelector(".viz-header p").textContent =
-    `${state.done || 0} of ${state.total || 0} files verified`;
+    `${Math.max(0, (state.done || 0) - (state.failed || 0))} verified ` +
+    `of ${state.total || 0} files · ${state.failed || 0} failed`;
 
   $("replayGlobe").disabled =
-    state.status === "copying" || verifiedQueue.length > 0;
+    ["copying", "awaiting_decision"].includes(state.status)
+    || verifiedQueue.length > 0;
 }
 
 let pipelineLastPhase = -1;
@@ -1057,6 +1189,8 @@ function renderPipeline(state) {
     planning: 1,
     ready: 2,
     copying: 3,
+    awaiting_decision: 3,
+    complete_with_errors: 3,
     complete: 4
   };
 
@@ -1077,10 +1211,15 @@ function renderPipeline(state) {
 
     } else if (index === current) {
       step.dataset.status =
-        state.status === "error" ? "error" : "active";
+        ["error", "complete_with_errors"].includes(state.status)
+          ? "error" : "active";
 
       if (state.status === "error") {
         caption.textContent = "Stopped";
+      } else if (state.status === "awaiting_decision") {
+        caption.textContent = "Awaiting file decision";
+      } else if (state.status === "complete_with_errors") {
+        caption.textContent = `Completed with ${state.failed || 0} errors`;
       } else if (state.status === "ready") {
         caption.textContent = "Awaiting approval";
       } else if (state.total &&

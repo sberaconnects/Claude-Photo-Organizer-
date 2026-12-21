@@ -155,5 +155,169 @@ class CopyRecoveryTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), before)
 
 
+
+    def test_checkpoint_reuse_without_rehash(self):
+        apply(self.plan["id"], self.work)
+
+        with patch(
+            "copy_rules.file_hash",
+            side_effect=AssertionError("Unnecessary rehash"),
+        ):
+            report = apply(self.plan["id"], self.work)
+
+        self.assertEqual(report["status"], "complete")
+
+        self.assertTrue(all(
+            r["checkpoint_reused"]
+            for r in report["results"]
+        ))
+
+    def test_continue_after_changed_source(self):
+        original = self.source / "photo-0.jpg"
+        original.write_bytes(b"changed content")
+
+        report = apply(
+            self.plan["id"],
+            self.work,
+            continue_on_error=True,
+        )
+
+        self.assertEqual(
+            report["status"],
+            "complete_with_errors",
+        )
+
+        self.assertEqual(report["failed"], 1)
+        self.assertEqual(report["verified"], 2)
+
+        self.assertFalse(
+            (self.dest / "photo-0.jpg").exists()
+        )
+
+        self.assertTrue(
+            (self.dest / "photo-1.jpg").exists()
+        )
+
+        self.assertTrue(
+            (self.dest / "photo-2.jpg").exists()
+        )
+
+        self.assertEqual(
+            original.read_bytes(),
+            b"changed content",
+        )
+
+        import sqlite3
+
+        with sqlite3.connect(
+            self.work / "copy-checkpoints.sqlite3"
+        ) as db:
+            count = db.execute(
+                "SELECT COUNT(*) FROM copy_failures"
+            ).fetchone()[0]
+
+        self.assertEqual(count, 1)
+
+        # Restore the synthetic original and retry.
+        original.write_bytes(b"synthetic-photo-0")
+
+        retried = apply(
+            self.plan["id"],
+            self.work,
+            continue_on_error=True,
+        )
+
+        self.assertEqual(retried["status"], "complete")
+        self.assertEqual(retried["failed"], 0)
+
+        self.assertTrue(
+            retried["results"][1]["checkpoint_reused"]
+        )
+
+        self.assertTrue(
+            retried["results"][2]["checkpoint_reused"]
+        )
+
+        with sqlite3.connect(
+            self.work / "copy-checkpoints.sqlite3"
+        ) as db:
+            count = db.execute(
+                "SELECT COUNT(*) FROM copy_failures"
+            ).fetchone()[0]
+
+        self.assertEqual(count, 0)
+
+    def test_continue_after_destination_conflict(self):
+        target = self.dest / "photo-0.jpg"
+        target.write_bytes(b"unrelated file")
+
+        report = apply(
+            self.plan["id"],
+            self.work,
+            continue_on_error=True,
+        )
+
+        self.assertEqual(
+            report["status"],
+            "complete_with_errors",
+        )
+
+        self.assertEqual(report["failed"], 1)
+        self.assertEqual(report["verified"], 2)
+
+        self.assertEqual(
+            target.read_bytes(),
+            b"unrelated file",
+        )
+
+    def test_persistent_io_failure_remains_fatal(self):
+        import errno
+
+        with patch(
+            "copy_rules.shutil.copy2",
+            side_effect=OSError(errno.EIO, "Test I/O failure"),
+        ) as copied, patch("copy_rules.time.sleep"):
+
+            with self.assertRaises(OSError):
+                apply(
+                    self.plan["id"],
+                    self.work,
+                    continue_on_error=True,
+                )
+
+        self.assertEqual(copied.call_count, 3)
+
+        self.assertFalse(
+            (self.dest / "photo-0.jpg").exists()
+        )
+
+    def test_transient_io_failure_retried(self):
+        import errno
+        import shutil
+
+        real_copy = shutil.copy2
+        attempts = 0
+
+        def copy_with_retry(*args, **kwargs):
+            nonlocal attempts
+
+            attempts += 1
+
+            if attempts == 1:
+                raise OSError(errno.EAGAIN, "Temporary error")
+
+            return real_copy(*args, **kwargs)
+
+        with patch(
+            "copy_rules.shutil.copy2",
+            side_effect=copy_with_retry,
+        ), patch("copy_rules.time.sleep"):
+
+            report = apply(self.plan["id"], self.work)
+
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual(attempts, 4)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

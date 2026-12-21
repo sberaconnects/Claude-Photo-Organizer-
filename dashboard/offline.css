@@ -910,3 +910,29 @@ button.primary {
 .globe-slot img {
     filter: none;
 }
+
+/* Interactive copy recovery */
+
+#copyErrorDialog {
+    width: min(680px, calc(100vw - 32px));
+}
+
+#decisionFilename,
+#decisionError {
+    overflow-wrap: anywhere;
+}
+
+#decisionError,
+#decisionRequestError {
+    color: #fca5a5;
+}
+
+.decision-actions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 12px;
+}
+
+#copyFailureReport {
+    color: #67e8f9;
+}

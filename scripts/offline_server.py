@@ -1,6 +1,7 @@
 """Local web API for the offline photo organizer."""
 
 import json
+from datetime import datetime, timezone
 import os
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from urllib.parse import urlparse, parse_qs
 
 from common import DATA, WORK, ROOT, load
 from offline_workflow import prepare, apply, save_json
+from copy_checkpoint import checkpoint_count, read_failures
 from visualization import visual_density, visual_sample, preview_window
 
 
@@ -55,6 +57,38 @@ current_plan = None
 stop_requested = threading.Event()
 scan_process = None
 JOB_STATE = Path(WORK) / "offline-job.json"
+decision_condition = threading.Condition(lock)
+
+
+def log_job_event(snapshot):
+    try:
+        event = {
+            "time": datetime.now(timezone.utc).isoformat(),
+            "scan_id": snapshot.get("scan_id"),
+            "plan_id": snapshot.get("plan_id"),
+            "status": snapshot.get("status"),
+            "message": snapshot.get("message"),
+            "done": snapshot.get("done"),
+            "total": snapshot.get("total"),
+            "failed": snapshot.get("failed", 0),
+            "pending_error": snapshot.get("pending_error"),
+        }
+
+        path = Path(WORK) / "job-events.jsonl"
+
+        fd = os.open(
+            path,
+            os.O_CREAT | os.O_WRONLY | os.O_APPEND,
+            0o600,
+        )
+
+        with os.fdopen(fd, "a") as f:
+            f.write(json.dumps(event) + "\\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    except OSError as error:
+        print(f"Job log unavailable: {error}", flush=True)
 
 
 def update(**values):
@@ -66,6 +100,9 @@ def update(**values):
             save_json(JOB_STATE, snapshot)
 
         state.update(values)
+
+        if "status" in values or values.get("stop_requested"):
+            log_job_event(state)
 
 
 from path_policy import allowed_parts, resolve_folder
@@ -158,7 +195,8 @@ def restore_job():
 
         if status not in (
             "ready", "complete", "scanning", "planning",
-            "copying", "cancelled", "error", "interrupted"
+            "copying", "cancelled", "error", "interrupted",
+            "awaiting_decision", "complete_with_errors"
         ):
             raise ValueError("Invalid saved job status")
 
@@ -168,12 +206,12 @@ def restore_job():
             saved["status"] = "interrupted"
             saved["resume_kind"] = "scan"
 
-        elif status == "copying":
+        elif status in ("copying", "awaiting_decision"):
             saved["status"] = "interrupted"
             saved["resume_kind"] = "copy"
 
         if (
-            saved["status"] in ("ready", "complete")
+            saved["status"] in ("ready", "complete", "complete_with_errors")
             or saved.get("resume_kind") == "copy"
         ):
             current_plan = load_saved_plan(saved)
@@ -181,6 +219,8 @@ def restore_job():
             current_plan = None
 
         saved["stop_requested"] = False
+        saved["pending_error"] = None
+        saved["pending_action"] = None
 
         if saved["status"] == "interrupted":
             saved["message"] = (
@@ -206,6 +246,7 @@ def restore_job():
             total=0,
         )
 
+        log_job_event(state)
         print(state["message"], flush=True)
 
 
@@ -229,6 +270,17 @@ def begin_copy(plan_id, visual_limit=192):
         total=len(current_plan["entries"]),
         copied=0,
         verified_skip=0,
+        checkpoint_hits=0,
+        failed=0,
+        skip_file_errors=False,
+        pending_error=None,
+        pending_action=None,
+        rehashed_existing=0,
+        copy_targets_verified=0,
+        saved_checkpoints=checkpoint_count(
+            Path(WORK) / "copy-checkpoints.sqlite3",
+            plan_id,
+        ),
         verified_sample_ids=[],
     )
 
@@ -388,6 +440,67 @@ def scan_job(source, destination, limit, strategy="date"):
             scan_process = None
 
 
+def wait_for_file_decision(entry, error, attempts):
+    with decision_condition:
+
+        if stop_requested.is_set():
+            return "stop"
+
+        if state.get("skip_file_errors"):
+            return "skip"
+
+        pending = {
+            "token": uuid4().hex,
+            "entry_id": entry["id"],
+            "source": entry["source"],
+            "target": entry["target"],
+            "error": str(error),
+            "attempts": attempts,
+        }
+
+        update(
+            status="awaiting_decision",
+            resume_kind="copy",
+            pending_error=pending,
+            pending_action=None,
+            message="A file needs your decision",
+        )
+
+        while (
+            not stop_requested.is_set()
+            and state.get("pending_action") is None
+        ):
+            decision_condition.wait(timeout=0.5)
+
+        action = (
+            "stop"
+            if stop_requested.is_set()
+            else state["pending_action"]
+        )
+
+        skip_all = action == "skip_all"
+
+        if action == "stop":
+            stop_requested.set()
+
+        update(
+            status="copying",
+            pending_error=None,
+            pending_action=None,
+            skip_file_errors=(
+                state.get("skip_file_errors", False) or skip_all
+            ),
+            stop_requested=stop_requested.is_set(),
+            message=(
+                "Stopping safely..."
+                if action == "stop"
+                else f"File decision: {action}"
+            ),
+        )
+
+        return "skip" if skip_all else action
+
+
 def copy_job(plan_id):
     try:
         entries = current_plan["entries"]
@@ -403,10 +516,23 @@ def copy_job(plan_id):
                 state["done"] = done
                 state["total"] = total
 
+                if entry["result"] == "failed":
+                    state["failed"] += 1
+                    state["last_file_error"] = entry.get("error")
+                    return
+
+                if entry["status"] == "copy":
+                    state["copy_targets_verified"] += 1
+
                 if entry["result"] == "copied":
                     state["copied"] += 1
                 else:
                     state["verified_skip"] += 1
+
+                    if entry.get("checkpoint_reused"):
+                        state["checkpoint_hits"] += 1
+                    else:
+                        state["rehashed_existing"] += 1
 
                 if entry["id"] in sample_ids:
                     state["verified_sample_ids"].append(entry["id"])
@@ -414,7 +540,8 @@ def copy_job(plan_id):
         report = apply(
             plan_id, WORK,
             progress=progress,
-            cancelled=stop_requested.is_set
+            cancelled=stop_requested.is_set,
+            on_file_error=wait_for_file_decision,
         )
         update(
             status=report["status"],
@@ -422,7 +549,11 @@ def copy_job(plan_id):
             message=(
                 "Copy and verification completed"
                 if report["status"] == "complete"
-                else f"Stopped safely. {report['processed']} files verified."
+                else (
+                    f"Completed with {report['failed']} file errors"
+                    if report["status"] == "complete_with_errors"
+                    else f"Stopped safely. {report['verified']} files verified."
+                )
             ),
             summary=report["summary"],
         )
@@ -581,6 +712,45 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     return self.wfile.write(body)
+
+            if url.path == "/api/failures":
+                with lock:
+                    if (
+                        current_plan is None
+                        or query.get("plan", [""])[0] != current_plan["id"]
+                    ):
+                        return self.send_json(
+                            {"error": "No matching plan"}, 404
+                        )
+
+                    plan_id = current_plan["id"]
+
+                    failures = read_failures(
+                        Path(WORK) / "copy-checkpoints.sqlite3",
+                        plan_id,
+                    )
+
+                    entries = {
+                        entry["id"]: entry
+                        for entry in current_plan["entries"]
+                    }
+
+                    report = []
+
+                    for failure in failures:
+                        entry = entries.get(failure["entry_id"])
+
+                        if entry is not None:
+                            report.append({
+                                **entry,
+                                **failure,
+                            })
+
+                    return self.send_json({
+                        "id": plan_id,
+                        "failed": len(report),
+                        "entries": report,
+                    })
 
             if url.path == "/api/visualization":
                 with lock:
@@ -762,15 +932,42 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
 
             with lock:
+                if self.path == "/api/error-action":
+                    pending = state.get("pending_error") or {}
+
+                    if (
+                        state["status"] != "awaiting_decision"
+                        or body.get("scan_id") != state.get("scan_id")
+                        or body.get("plan_id") != state.get("plan_id")
+                        or body.get("token") != pending.get("token")
+                        or state.get("pending_action") is not None
+                    ):
+                        raise ValueError("No matching pending file decision")
+
+                    action = body.get("action")
+
+                    if action not in (
+                        "retry", "skip", "skip_all", "stop"
+                    ):
+                        raise ValueError("Invalid file decision")
+
+                    state["pending_action"] = action
+                    decision_condition.notify_all()
+
+                    return self.send_json({"accepted": True}, 202)
+
                 if self.path == "/api/stop":
 
-                    if state["status"] not in ("scanning", "planning", "copying"):
+                    if state["status"] not in (
+                        "scanning", "planning", "copying", "awaiting_decision"
+                    ):
                         raise ValueError("No active job to stop")
 
                     if body.get("scan_id") != state.get("scan_id"):
                         raise ValueError("Job no longer matches")
 
                     stop_requested.set()
+                    decision_condition.notify_all()
                     terminate_scan()
 
                     update(
@@ -780,7 +977,9 @@ class Handler(BaseHTTPRequestHandler):
 
                     return self.send_json({"accepted": True}, 202)
 
-                if state["status"] in ("scanning", "planning", "copying"):
+                if state["status"] in (
+                    "scanning", "planning", "copying", "awaiting_decision"
+                ):
                     raise ValueError("Another job is already running")
 
                 if self.path == "/api/upload/start":
@@ -875,7 +1074,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif self.path == "/api/resume":
                     if (
                         state["status"] not in (
-                            "interrupted", "cancelled", "error"
+                            "interrupted", "cancelled", "error",
+                            "complete_with_errors"
                         )
                         or body.get("scan_id") != state.get("scan_id")
                     ):

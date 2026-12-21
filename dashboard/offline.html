@@ -88,6 +88,47 @@
   <button class="primary" id="approve" disabled>
     Approve and copy
   </button>
+
+  <button id="discardFailedJob" hidden type="button">
+    Discard saved job
+  </button>
+
+  <p>
+    <a id="copyFailureReport" hidden target="_blank" rel="noopener">
+      View failed-file report
+    </a>
+  </p>
+
+  <dialog id="copyErrorDialog">
+    <h2>Copy verification failed</h2>
+
+    <p id="decisionFilename"></p>
+    <p id="decisionError" role="alert"></p>
+    <p id="decisionProgress"></p>
+
+    <p>The original file has not been modified.</p>
+
+    <div class="decision-actions">
+      <button class="primary" data-copy-action="skip">
+        Skip file &amp; continue
+      </button>
+
+      <button data-copy-action="retry">
+        Retry file
+      </button>
+
+      <button data-copy-action="skip_all">
+        Skip all similar errors
+      </button>
+
+      <button data-copy-action="stop">
+        Stop job
+      </button>
+    </div>
+
+    <p id="decisionRequestError" role="alert"></p>
+  </dialog>
+
 </section>
 
 <section class="card" id="visualization" hidden>
